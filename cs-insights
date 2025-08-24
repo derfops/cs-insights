@@ -1,0 +1,2050 @@
+#!/usr/bin/env python3
+"""
+AWS Backup Insights - Ferramenta de análise de backups AWS com relatório HTML
+
+Uso: ./backup-insights <region>
+
+Exemplo:
+  export AWS_PROFILE="meu-perfil"
+  ./backup-insights us-east-1
+"""
+
+import argparse
+import json
+import logging
+import os
+import random
+import sys
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta, timezone
+from functools import wraps
+from typing import Dict, List, Optional, Set
+
+import boto3
+from botocore.exceptions import ClientError, NoCredentialsError, ProfileNotFound
+
+
+
+# Import brand colors
+try:
+    from brand_colors import (
+        PRIMARY_COLORS, STATUS_COLORS, BACKGROUND_COLORS, 
+        CHART_COLORS, GRADIENTS, SEVERITY_MAPPING,
+        get_primary_color, get_chart_colors, get_background_colors, get_status_color
+    )
+except ImportError:
+    logger.warning("brand_colors.py não encontrado. Usando cores padrão.")
+    # Cores padrão caso o arquivo não exista
+    PRIMARY_COLORS = {
+        'navy_blue': '#1e3a8a',
+        'steel_blue': '#334155',
+        'emerald': '#059669'
+    }
+    STATUS_COLORS = {
+        'success': '#10b981',
+        'warning': '#f59e0b',
+        'danger': '#dc2626',
+        'info': '#3b82f6'
+    }
+    CHART_COLORS = ['#1e3a8a', '#059669', '#f59e0b', '#dc2626', '#3b82f6']
+    SEVERITY_MAPPING = {
+        'success': '#10b981',
+        'warning': '#f59e0b', 
+        'danger': '#dc2626'
+    }
+    BACKGROUND_COLORS = {
+        'primary': '#f8fafc',
+        'secondary': '#f1f5f9'
+    }
+    GRADIENTS = {
+        'primary': 'linear-gradient(135deg, #1e3a8a 0%, #334155 100%)'
+    }
+
+
+# Configuração de logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.FileHandler('backup-insights.log'),
+        logging.StreamHandler(sys.stdout)
+    ]
+)
+logger = logging.getLogger(__name__)
+
+# Funções auxiliares para logging estruturado
+def log_step_start(step_name: str, description: str = ""):
+    """Log do início de uma etapa com formatação visual."""
+    separator = "=" * 80
+    logger.info(f"\n{separator}")
+    logger.info(f"🚀 INICIANDO: {step_name}")
+    if description:
+        logger.info(f"📋 Descrição: {description}")
+    logger.info(f"{separator}")
+
+def log_step_progress(step_name: str, current: int, total: int, item_name: str = "itens"):
+    """Log de progresso de uma etapa."""
+    percentage = (current / total * 100) if total > 0 else 0
+    logger.info(f"⏳ {step_name}: {current}/{total} {item_name} ({percentage:.1f}%)")
+
+def log_step_success(step_name: str, details: str = ""):
+    """Log de sucesso de uma etapa."""
+    logger.info(f"✅ CONCLUÍDO: {step_name}")
+    if details:
+        logger.info(f"📊 Resultado: {details}")
+
+def log_step_warning(step_name: str, warning: str):
+    """Log de warning em uma etapa."""
+    logger.warning(f"⚠️  {step_name}: {warning}")
+
+def log_step_error(step_name: str, error: str):
+    """Log de erro em uma etapa."""
+    logger.error(f"❌ ERRO em {step_name}: {error}")
+
+def log_debug_data(label: str, data: dict):
+    """Log de dados para debug."""
+    logger.info(f"🔍 DEBUG - {label}:")
+    for key, value in data.items():
+        if isinstance(value, (list, dict)):
+            logger.info(f"   {key}: {len(value) if hasattr(value, '__len__') else str(value)}")
+        else:
+            logger.info(f"   {key}: {value}")
+
+def log_checklist_header():
+    """Log do cabeçalho do checklist de execução."""
+    logger.info("\n" + "=" * 80)
+    logger.info("📋 CS INSIGHTS - CHECKLIST DE EXECUÇÃO")
+    logger.info("=" * 80)
+
+def log_checklist_item(item: str, status: str = "PENDENTE"):
+    """Log de item do checklist."""
+    status_icons = {
+        "PENDENTE": "⏳",
+        "EXECUTANDO": "🔄", 
+        "CONCLUIDO": "✅",
+        "ERRO": "❌",
+        "AVISO": "⚠️"
+    }
+    icon = status_icons.get(status, "❓")
+    logger.info(f"{icon} {item}: {status}")
+
+def log_execution_summary(start_time: datetime, data_summary: dict):
+    """Log do resumo final da execução."""
+    execution_time = (datetime.now(timezone.utc) - start_time).total_seconds()
+    logger.info("\n" + "=" * 80)
+    logger.info("📊 RESUMO DA EXECUÇÃO")
+    logger.info("=" * 80)
+    logger.info(f"⏱️  Tempo total: {execution_time:.2f} segundos")
+    logger.info(f"🏷️  Versão: {data_summary.get('version', 'N/A')}")
+    logger.info(f"🌍 Região: {data_summary.get('region', 'N/A')}")
+    logger.info(f"📅 Período: {data_summary.get('period_days', 'N/A')} dias")
+    logger.info("=" * 80)
+
+
+def retry_aws_call(max_retries=3, backoff_factor=1.0):
+    """Decorator para retry automático de chamadas AWS com backoff exponencial."""
+    def decorator(func):
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            last_exception = None
+            
+            for attempt in range(max_retries):
+                try:
+                    return func(*args, **kwargs)
+                except ClientError as e:
+                    error_code = e.response.get('Error', {}).get('Code', '')
+                    
+                    # Não fazer retry para erros que não são temporários
+                    if error_code in ['AccessDenied', 'InvalidParameterValue', 'ValidationException']:
+                        raise e
+                    
+                    last_exception = e
+                    if attempt < max_retries - 1:
+                        wait_time = backoff_factor * (2 ** attempt) + random.uniform(0, 1)
+                        logger.warning(f"Tentativa {attempt + 1} falhou: {str(e)}. Tentando novamente em {wait_time:.2f}s...")
+                        time.sleep(wait_time)
+                    else:
+                        logger.error(f"Todas as {max_retries} tentativas falharam para {func.__name__}")
+                        
+                except Exception as e:
+                    last_exception = e
+                    if attempt < max_retries - 1:
+                        wait_time = backoff_factor * (2 ** attempt) + random.uniform(0, 1)
+                        logger.warning(f"Tentativa {attempt + 1} falhou: {str(e)}. Tentando novamente em {wait_time:.2f}s...")
+                        time.sleep(wait_time)
+                    else:
+                        logger.error(f"Todas as {max_retries} tentativas falharam para {func.__name__}")
+            
+            raise last_exception
+        return wrapper
+    return decorator
+
+
+class AWSBackupInsights:
+    """Classe principal para análise de backups AWS com relatório HTML."""
+    
+    def __init__(self, region: str, profile: Optional[str] = None):
+        self.region = region
+        self.profile = profile
+        self.session = self._create_session()
+        self._initialize_clients()
+        self.cache = {}
+        
+    def _create_session(self) -> boto3.Session:
+        """Cria sessão AWS com profile se especificado."""
+        try:
+            if self.profile:
+                logger.info(f"Usando AWS Profile: {self.profile}")
+                session = boto3.Session(profile_name=self.profile)
+            else:
+                session = boto3.Session()
+            
+            # Testa credenciais
+            sts = session.client('sts')
+            identity = sts.get_caller_identity()
+            logger.info(f"Conectado como: {identity.get('Arn')}")
+            
+            return session
+            
+        except ProfileNotFound:
+            logger.error(f"Profile AWS '{self.profile}' não encontrado")
+            sys.exit(1)
+        except NoCredentialsError:
+            logger.error("Credenciais AWS não encontradas")
+            sys.exit(1)
+        except Exception as e:
+            logger.error(f"Erro ao criar sessão AWS: {str(e)}")
+            sys.exit(1)
+    
+    def _initialize_clients(self):
+        """Inicializa clientes AWS."""
+        try:
+            self.backup_client = self.session.client('backup', region_name=self.region)
+            self.ec2_client = self.session.client('ec2', region_name=self.region)
+            self.rds_client = self.session.client('rds', region_name=self.region)
+            self.s3_client = self.session.client('s3', region_name=self.region)
+            self.pricing_client = self.session.client('pricing', region_name='us-east-1')  # Pricing só em us-east-1
+            self.cloudwatch_client = self.session.client('cloudwatch', region_name=self.region)
+            self.redshift_client = self.session.client('redshift', region_name=self.region)
+            self.logs_client = self.session.client('logs', region_name=self.region)
+            self.fsx_client = self.session.client('fsx', region_name=self.region)
+            
+            logger.info(f"Clientes AWS inicializados para região: {self.region}")
+            
+        except Exception as e:
+            logger.error(f"Erro ao inicializar clientes AWS: {str(e)}")
+            sys.exit(1)
+    
+    def validate_region(self) -> bool:
+        """Valida se a região é válida para AWS Backup."""
+        try:
+            available_regions = self.session.get_available_regions('backup')
+            if self.region not in available_regions:
+                logger.error(f"Região '{self.region}' não é válida para AWS Backup")
+                logger.info(f"Regiões disponíveis: {', '.join(available_regions)}")
+                return False
+            return True
+        except Exception as e:
+            logger.error(f"Erro ao validar região: {str(e)}")
+            return False
+
+    @retry_aws_call(max_retries=3, backoff_factor=1.0)
+    def get_all_ec2_instances(self) -> List[Dict]:
+        """Obtém todas as instâncias EC2 na região."""
+        logger.info("Coletando todas as instâncias EC2...")
+        
+        try:
+            instances = []
+            paginator = self.ec2_client.get_paginator('describe_instances')
+            
+            for page in paginator.paginate():
+                for reservation in page['Reservations']:
+                    for instance in reservation['Instances']:
+                        # Obter tags
+                        tags = {tag['Key']: tag['Value'] for tag in instance.get('Tags', [])}
+                        
+                        # Obter informações da AMI
+                        ami_id = instance.get('ImageId')
+                        ami_name = 'N/A'
+                        if ami_id:
+                            try:
+                                ami_response = self.ec2_client.describe_images(ImageIds=[ami_id])
+                                if ami_response.get('Images') and len(ami_response['Images']) > 0:
+                                    ami_name = ami_response['Images'][0].get('Name', f'AMI-{ami_id}')
+                                    logger.debug(f"AMI {ami_id} nome: {ami_name}")
+                                else:
+                                    logger.warning(f"AMI {ami_id} não encontrada ou sem permissão")
+                                    ami_name = f'AMI-{ami_id}'
+                            except self.ec2_client.exceptions.ClientError as e:
+                                error_code = e.response['Error']['Code']
+                                if error_code == 'InvalidAMIID.NotFound':
+                                    logger.warning(f"AMI {ami_id} não existe mais")
+                                    ami_name = f'AMI-{ami_id} (não encontrada)'
+                                elif error_code == 'UnauthorizedOperation':
+                                    logger.warning(f"Sem permissão para acessar AMI {ami_id}")
+                                    ami_name = f'AMI-{ami_id} (sem permissão)'
+                                else:
+                                    logger.warning(f"Erro ao obter AMI {ami_id}: {str(e)}")
+                                    ami_name = f'AMI-{ami_id}'
+                            except Exception as e:
+                                logger.warning(f"Erro inesperado ao obter AMI {ami_id}: {str(e)}")
+                                ami_name = f'AMI-{ami_id}'
+                        
+                        # Obter volumes anexados
+                        volumes = []
+                        for bdm in instance.get('BlockDeviceMappings', []):
+                            if 'Ebs' in bdm:
+                                volumes.append({
+                                    'volume_id': bdm['Ebs']['VolumeId'],
+                                    'device_name': bdm['DeviceName'],
+                                    'delete_on_termination': bdm['Ebs'].get('DeleteOnTermination', False)
+                                })
+                        
+                        instances.append({
+                            'instance_id': instance['InstanceId'],
+                            'instance_type': instance['InstanceType'],
+                            'state': instance['State']['Name'],
+                            'launch_time': instance.get('LaunchTime'),
+                            'availability_zone': instance.get('Placement', {}).get('AvailabilityZone'),
+                            'vpc_id': instance.get('VpcId'),
+                            'subnet_id': instance.get('SubnetId'),
+                            'private_ip': instance.get('PrivateIpAddress'),
+                            'public_ip': instance.get('PublicIpAddress'),
+                            'security_groups': [sg['GroupId'] for sg in instance.get('SecurityGroups', [])],
+                            'key_name': instance.get('KeyName'),
+                            'platform': instance.get('Platform'),
+                            'architecture': instance.get('Architecture'),
+                            'virtualization_type': instance.get('VirtualizationType'),
+                            'root_device_type': instance.get('RootDeviceType'),
+                            'ami_id': ami_id,
+                            'ami_name': ami_name,
+                            'tags': tags,
+                            'name': tags.get('Name', 'N/A'),
+                            'volumes': volumes
+                        })
+            
+            logger.info(f"Coletadas {len(instances)} instâncias EC2")
+            return instances
+            
+        except Exception as e:
+            logger.error(f"Erro ao coletar instâncias EC2: {str(e)}")
+            return []
+
+    @retry_aws_call(max_retries=3, backoff_factor=1.0)
+    def get_all_rds_instances(self) -> List[Dict]:
+        """Obtém todas as instâncias RDS na região."""
+        logger.info("Coletando todas as instâncias RDS...")
+        
+        try:
+            instances = []
+            paginator = self.rds_client.get_paginator('describe_db_instances')
+            
+            for page in paginator.paginate():
+                for instance in page['DBInstances']:
+                    instances.append({
+                        'db_instance_identifier': instance.get('DBInstanceIdentifier'),
+                        'db_instance_class': instance.get('DBInstanceClass'),
+                        'engine': instance.get('Engine'),
+                        'engine_version': instance.get('EngineVersion'),
+                        'db_instance_status': instance.get('DBInstanceStatus'),
+                        'master_username': instance.get('MasterUsername'),
+                        'allocated_storage': instance.get('AllocatedStorage', 0),
+                        'storage_type': instance.get('StorageType'),
+                        'storage_encrypted': instance.get('StorageEncrypted', False),
+                        'multi_az': instance.get('MultiAZ', False),
+                        'publicly_accessible': instance.get('PubliclyAccessible', False),
+                        'backup_retention_period': instance.get('BackupRetentionPeriod', 0),
+                        'preferred_backup_window': instance.get('PreferredBackupWindow'),
+                        'preferred_maintenance_window': instance.get('PreferredMaintenanceWindow'),
+                        'latest_restorable_time': instance.get('LatestRestorableTime'),
+                        'auto_minor_version_upgrade': instance.get('AutoMinorVersionUpgrade', False),
+                        'read_replica_source': instance.get('ReadReplicaSourceDBInstanceIdentifier'),
+                        'read_replicas': instance.get('ReadReplicaDBInstanceIdentifiers', []),
+                        'availability_zone': instance.get('AvailabilityZone'),
+                        'vpc_security_groups': [sg['VpcSecurityGroupId'] for sg in instance.get('VpcSecurityGroups', [])],
+                        'db_subnet_group': instance.get('DBSubnetGroup', {}).get('DBSubnetGroupName'),
+                        'option_group_memberships': [og['OptionGroupName'] for og in instance.get('OptionGroupMemberships', [])],
+                        'parameter_groups': [pg['DBParameterGroupName'] for pg in instance.get('DBParameterGroups', [])],
+                        'deletion_protection': instance.get('DeletionProtection', False),
+                        'performance_insights_enabled': instance.get('PerformanceInsightsEnabled', False),
+                        'monitoring_interval': instance.get('MonitoringInterval', 0),
+                        'enhanced_monitoring_resource_arn': instance.get('EnhancedMonitoringResourceArn'),
+                        'instance_create_time': instance.get('InstanceCreateTime')
+                    })
+            
+            logger.info(f"Coletadas {len(instances)} instâncias RDS")
+            return instances
+            
+        except Exception as e:
+            logger.error(f"Erro ao coletar instâncias RDS: {str(e)}")
+            return []
+
+    def get_ebs_volumes_with_snapshots(self) -> Dict:
+        """Obtém todos os volumes EBS e seus snapshots."""
+        logger.info("Coletando volumes EBS e snapshots...")
+        
+        try:
+            volumes = []
+            snapshots = []
+            
+            # Volumes EBS
+            volume_paginator = self.ec2_client.get_paginator('describe_volumes')
+            for page in volume_paginator.paginate():
+                for volume in page['Volumes']:
+                    # Obter tags
+                    tags = {tag['Key']: tag['Value'] for tag in volume.get('Tags', [])}
+                    
+                    # Verificar se está anexado a uma instância
+                    attachments = volume.get('Attachments', [])
+                    attached_instance = attachments[0].get('InstanceId') if attachments else None
+                    
+                    volumes.append({
+                        'volume_id': volume['VolumeId'],
+                        'size_gb': volume['Size'],
+                        'volume_type': volume['VolumeType'],
+                        'state': volume['State'],
+                        'encrypted': volume.get('Encrypted', False),
+                        'create_time': volume.get('CreateTime'),
+                        'availability_zone': volume.get('AvailabilityZone'),
+                        'iops': volume.get('Iops'),
+                        'throughput': volume.get('Throughput'),
+                        'snapshot_id': volume.get('SnapshotId'),
+                        'kms_key_id': volume.get('KmsKeyId'),
+                        'tags': tags,
+                        'name': tags.get('Name', 'N/A'),
+                        'attached_instance': attached_instance,
+                        'device_name': attachments[0].get('Device') if attachments else None,
+                        'attachment_state': attachments[0].get('State') if attachments else 'detached'
+                    })
+            
+            # Snapshots
+            snapshot_paginator = self.ec2_client.get_paginator('describe_snapshots')
+            for page in snapshot_paginator.paginate(OwnerIds=['self']):
+                for snapshot in page['Snapshots']:
+                    # Obter tags
+                    tags = {tag['Key']: tag['Value'] for tag in snapshot.get('Tags', [])}
+                    
+                    snapshots.append({
+                        'snapshot_id': snapshot['SnapshotId'],
+                        'volume_id': snapshot.get('VolumeId'),
+                        'volume_size': snapshot['VolumeSize'],
+                        'state': snapshot['State'],
+                        'start_time': snapshot.get('StartTime'),
+                        'progress': snapshot.get('Progress'),
+                        'encrypted': snapshot.get('Encrypted', False),
+                        'description': snapshot.get('Description', ''),
+                        'owner_id': snapshot.get('OwnerId'),
+                        'kms_key_id': snapshot.get('KmsKeyId'),
+                        'data_encryption_key_id': snapshot.get('DataEncryptionKeyId'),
+                        'tags': tags,
+                        'name': tags.get('Name', 'N/A')
+                    })
+            
+            logger.info(f"Coletados {len(volumes)} volumes EBS e {len(snapshots)} snapshots")
+            
+            return {
+                'volumes': volumes,
+                'snapshots': snapshots
+            }
+            
+        except Exception as e:
+            logger.error(f"Erro ao coletar volumes EBS e snapshots: {str(e)}")
+            return {'volumes': [], 'snapshots': []}
+    
+    def analyze_snapshots_lifecycle(self, snapshots: List[Dict]) -> Dict:
+        """Analisa snapshots por ciclo de vida (recentes, antigas, legadas)."""
+        logger.info("Analisando ciclo de vida dos snapshots...")
+        
+        from datetime import datetime, timezone, timedelta
+        
+        now = datetime.now(timezone.utc)
+        three_months_ago = now - timedelta(days=90)
+        six_months_ago = now - timedelta(days=180)
+        
+        lifecycle_analysis = {
+            'recent': [],      # < 3 meses
+            'old': [],         # 3-6 meses
+            'legacy': [],      # > 6 meses
+            'counters': {
+                'recent': 0,
+                'old': 0,
+                'legacy': 0,
+                'total': len(snapshots)
+            },
+            'size_analysis': {
+                'recent_gb': 0,
+                'old_gb': 0,
+                'legacy_gb': 0,
+                'total_gb': 0
+            }
+        }
+        
+        for snapshot in snapshots:
+            start_time = snapshot.get('start_time')
+            if not start_time:
+                continue
+                
+            # Garantir que start_time seja timezone-aware
+            if start_time.tzinfo is None:
+                start_time = start_time.replace(tzinfo=timezone.utc)
+            
+            volume_size_gb = snapshot.get('volume_size', 0)
+            
+            if start_time >= three_months_ago:
+                lifecycle_analysis['recent'].append(snapshot)
+                lifecycle_analysis['counters']['recent'] += 1
+                lifecycle_analysis['size_analysis']['recent_gb'] += volume_size_gb
+            elif start_time >= six_months_ago:
+                lifecycle_analysis['old'].append(snapshot)
+                lifecycle_analysis['counters']['old'] += 1
+                lifecycle_analysis['size_analysis']['old_gb'] += volume_size_gb
+            else:
+                lifecycle_analysis['legacy'].append(snapshot)
+                lifecycle_analysis['counters']['legacy'] += 1
+                lifecycle_analysis['size_analysis']['legacy_gb'] += volume_size_gb
+            
+            lifecycle_analysis['size_analysis']['total_gb'] += volume_size_gb
+        
+        logger.info(f"Análise de ciclo de vida: {lifecycle_analysis['counters']['recent']} recentes, {lifecycle_analysis['counters']['old']} antigas, {lifecycle_analysis['counters']['legacy']} legadas")
+        return lifecycle_analysis
+    
+    def analyze_ebs_types(self, volumes: List[Dict], backed_up_resources: set = None, snapshots: List[Dict] = None) -> Dict:
+        """Analisa tipos de volumes EBS e suas características."""
+        logger.info("Analisando tipos de volumes EBS...")
+        
+        if backed_up_resources is None:
+            backed_up_resources = set()
+        if snapshots is None:
+            snapshots = []
+        
+        ebs_analysis = {
+            'type_distribution': {},
+            'iops_analysis': {},
+            'size_analysis': {},
+            'detailed_volumes': [],
+            'statistics': {
+                'total_volumes': len(volumes),
+                'total_size_gb': 0,
+                'total_iops': 0,
+                'encrypted_count': 0,
+                'attached_count': 0
+            }
+        }
+        
+        for volume in volumes:
+            volume_type = volume.get('volume_type', 'unknown')
+            size_gb = volume.get('size_gb', 0) or 0  # Garantir que não seja None
+            iops = volume.get('iops', 0) or 0  # Garantir que não seja None
+            encrypted = volume.get('encrypted', False)
+            attached = volume.get('attached_instance') is not None
+            
+            # Distribuição por tipo
+            if volume_type not in ebs_analysis['type_distribution']:
+                ebs_analysis['type_distribution'][volume_type] = {
+                    'count': 0,
+                    'total_size_gb': 0,
+                    'total_iops': 0
+                }
+            
+            ebs_analysis['type_distribution'][volume_type]['count'] += 1
+            ebs_analysis['type_distribution'][volume_type]['total_size_gb'] += size_gb
+            ebs_analysis['type_distribution'][volume_type]['total_iops'] += iops
+            
+            # Análise de IOPS por tipo
+            if volume_type not in ebs_analysis['iops_analysis']:
+                ebs_analysis['iops_analysis'][volume_type] = {
+                    'min_iops': iops,
+                    'max_iops': iops,
+                    'avg_iops': 0,
+                    'total_iops': 0,
+                    'count': 0
+                }
+            
+            iops_data = ebs_analysis['iops_analysis'][volume_type]
+            iops_data['min_iops'] = min(iops_data['min_iops'], iops) if iops > 0 else iops_data['min_iops']
+            iops_data['max_iops'] = max(iops_data['max_iops'], iops)
+            iops_data['total_iops'] += iops
+            iops_data['count'] += 1
+            
+            # Determinar status de backup
+            volume_id = volume.get('volume_id')
+            volume_arn = f"arn:aws:ec2:{self.region}:{volume.get('owner_id', '')}:volume/{volume_id}"
+            has_backup = volume_arn in backed_up_resources
+            
+            # Contar snapshots do volume
+            volume_snapshots = [s for s in snapshots if s.get('volume_id') == volume_id]
+            snapshot_count = len(volume_snapshots)
+            
+            backup_status = self._determine_backup_status(has_backup, snapshot_count)
+            
+            # Volume detalhado para tabela
+            ebs_analysis['detailed_volumes'].append({
+                'volume_id': volume_id,
+                'volume_type': volume_type,
+                'size_gb': size_gb,
+                'iops': iops,
+                'throughput': volume.get('throughput', 0),
+                'encrypted': encrypted,
+                'state': volume.get('state'),
+                'attached_instance': volume.get('attached_instance', 'N/A'),
+                'availability_zone': volume.get('availability_zone'),
+                'create_time': volume.get('create_time'),
+                'name': volume.get('name', 'N/A'),
+                'has_backup': has_backup,
+                'snapshot_count': snapshot_count,
+                'backup_status': backup_status
+            })
+            
+            # Estatísticas gerais
+            ebs_analysis['statistics']['total_size_gb'] += size_gb
+            ebs_analysis['statistics']['total_iops'] += iops
+            if encrypted:
+                ebs_analysis['statistics']['encrypted_count'] += 1
+            if attached:
+                ebs_analysis['statistics']['attached_count'] += 1
+        
+        # Calcular médias de IOPS
+        for volume_type, iops_data in ebs_analysis['iops_analysis'].items():
+            if iops_data['count'] > 0:
+                iops_data['avg_iops'] = round(iops_data['total_iops'] / iops_data['count'], 2)
+        
+        logger.info(f"Análise EBS: {len(ebs_analysis['type_distribution'])} tipos diferentes, {ebs_analysis['statistics']['total_volumes']} volumes totais")
+        return ebs_analysis
+
+    def get_redshift_analysis(self) -> Dict:
+        """Análise detalhada de clusters Redshift incluindo snapshots e configurações."""
+        logger.info("Coletando análise detalhada de Redshift...")
+        
+        try:
+            redshift_data = {
+                'clusters': [],
+                'snapshots': [],
+                'summary': {
+                    'total_clusters': 0,
+                    'encrypted_count': 0,
+                    'publicly_accessible_count': 0,
+                    'automated_snapshot_retention_days': 0,
+                    'total_snapshots': 0,
+                    'total_storage_gb': 0
+                }
+            }
+            
+            # Redshift Clusters
+            paginator = self.redshift_client.get_paginator('describe_clusters')
+            
+            for page in paginator.paginate():
+                for cluster in page['Clusters']:
+                    # Obter tags do cluster
+                    try:
+                        tags_response = self.redshift_client.describe_tags(
+                            ResourceName=cluster['ClusterIdentifier'],
+                            ResourceType='cluster'
+                        )
+                        tags = {tag['Key']: tag['Value'] for tag in tags_response.get('TaggedResources', [{}])[0].get('Tags', [])}
+                    except Exception:
+                        tags = {}
+                    
+                    cluster_info = {
+                        'cluster_identifier': cluster.get('ClusterIdentifier'),
+                        'node_type': cluster.get('NodeType'),
+                        'cluster_status': cluster.get('ClusterStatus'),
+                        'master_username': cluster.get('MasterUsername'),
+                        'db_name': cluster.get('DBName'),
+                        'endpoint': cluster.get('Endpoint', {}).get('Address'),
+                        'port': cluster.get('Endpoint', {}).get('Port'),
+                        'cluster_create_time': cluster.get('ClusterCreateTime'),
+                        'automated_snapshot_retention_period': cluster.get('AutomatedSnapshotRetentionPeriod', 0),
+                        'preferred_maintenance_window': cluster.get('PreferredMaintenanceWindow'),
+                        'cluster_parameter_groups': [pg['ParameterGroupName'] for pg in cluster.get('ClusterParameterGroups', [])],
+                        'cluster_security_groups': [sg['ClusterSecurityGroupName'] for sg in cluster.get('ClusterSecurityGroups', [])],
+                        'vpc_security_groups': [sg['VpcSecurityGroupId'] for sg in cluster.get('VpcSecurityGroups', [])],
+                        'cluster_subnet_group_name': cluster.get('ClusterSubnetGroupName'),
+                        'vpc_id': cluster.get('VpcId'),
+                        'availability_zone': cluster.get('AvailabilityZone'),
+                        'publicly_accessible': cluster.get('PubliclyAccessible', False),
+                        'encrypted': cluster.get('Encrypted', False),
+                        'kms_key_id': cluster.get('KmsKeyId'),
+                        'enhanced_vpc_routing': cluster.get('EnhancedVpcRouting', False),
+                        'number_of_nodes': cluster.get('NumberOfNodes', 1),
+                        'tags': tags
+                    }
+                    
+                    redshift_data['clusters'].append(cluster_info)
+                    
+                    # Atualizar estatísticas
+                    redshift_data['summary']['total_clusters'] += 1
+                    if cluster.get('Encrypted', False):
+                        redshift_data['summary']['encrypted_count'] += 1
+                    if cluster.get('PubliclyAccessible', False):
+                        redshift_data['summary']['publicly_accessible_count'] += 1
+                    redshift_data['summary']['automated_snapshot_retention_days'] += cluster.get('AutomatedSnapshotRetentionPeriod', 0)
+            
+            # Redshift Snapshots
+            snapshot_paginator = self.redshift_client.get_paginator('describe_cluster_snapshots')
+            
+            for page in snapshot_paginator.paginate():
+                for snapshot in page['Snapshots']:
+                    snapshot_info = {
+                        'snapshot_identifier': snapshot.get('SnapshotIdentifier'),
+                        'cluster_identifier': snapshot.get('ClusterIdentifier'),
+                        'snapshot_type': snapshot.get('SnapshotType'),
+                        'status': snapshot.get('Status'),
+                        'snapshot_create_time': snapshot.get('SnapshotCreateTime'),
+                        'total_backup_size_mb': snapshot.get('TotalBackupSizeInMegaBytes', 0),
+                        'actual_incremental_backup_size_mb': snapshot.get('ActualIncrementalBackupSizeInMegaBytes', 0),
+                        'backup_progress_mb': snapshot.get('BackupProgressInMegaBytes', 0),
+                        'current_backup_rate_mb_per_second': snapshot.get('CurrentBackupRateInMegaBytesPerSecond', 0),
+                        'estimated_seconds_to_completion': snapshot.get('EstimatedSecondsToCompletion', 0),
+                        'elapsed_time_in_seconds': snapshot.get('ElapsedTimeInSeconds', 0),
+                        'source_region': snapshot.get('SourceRegion'),
+                        'encrypted': snapshot.get('Encrypted', False),
+                        'kms_key_id': snapshot.get('KmsKeyId'),
+                        'encrypted_with_hsm': snapshot.get('EncryptedWithHSM', False),
+                        'owner_account': snapshot.get('OwnerAccount'),
+                        'node_type': snapshot.get('NodeType'),
+                        'number_of_nodes': snapshot.get('NumberOfNodes', 1),
+                        'db_name': snapshot.get('DBName'),
+                        'master_username': snapshot.get('MasterUsername'),
+                        'port': snapshot.get('Port'),
+                        'vpc_id': snapshot.get('VpcId'),
+                        'availability_zone': snapshot.get('AvailabilityZone')
+                    }
+                    
+                    redshift_data['snapshots'].append(snapshot_info)
+                    redshift_data['summary']['total_snapshots'] += 1
+                    redshift_data['summary']['total_storage_gb'] += snapshot.get('TotalBackupSizeInMegaBytes', 0) / 1024
+            
+            logger.info(f"Análise Redshift concluída: {redshift_data['summary']['total_clusters']} clusters, {redshift_data['summary']['total_snapshots']} snapshots")
+            return redshift_data
+            
+        except Exception as e:
+            logger.error(f"Erro na análise Redshift: {str(e)}")
+            return redshift_data
+
+    def get_fsx_analysis(self) -> Dict:
+        """Coleta análise detalhada de FSX."""
+        logger.info("Coletando análise detalhada de FSX...")
+        
+        fsx_data = {
+            "file_systems": [],
+            "backups": [],
+            "summary": {
+                "total_file_systems": 0,
+                "total_backups": 0,
+                "total_storage_gb": 0,
+                "file_system_types": {}
+            }
+        }
+        
+        try:
+            # Obter sistemas de arquivos FSX
+            paginator = self.fsx_client.get_paginator("describe_file_systems")
+            for page in paginator.paginate():
+                for fs in page["FileSystems"]:
+                    fs_info = {
+                        "file_system_id": fs["FileSystemId"],
+                        "file_system_type": fs["FileSystemType"],
+                        "lifecycle_state": fs["Lifecycle"],
+                        "storage_capacity": fs.get("StorageCapacity", 0),
+                        "storage_type": fs.get("StorageType"),
+                        "creation_time": fs["CreationTime"].isoformat() if fs.get("CreationTime") else None,
+                        "vpc_id": fs.get("VpcId"),
+                        "subnet_ids": fs.get("SubnetIds", []),
+                        "dns_name": fs.get("DNSName"),
+                        "tags": fs.get("Tags", [])
+                    }
+                    
+                    # Adicionar informações específicas do tipo
+                    if fs['FileSystemType'] == 'WINDOWS':
+                        windows_config = fs.get('WindowsConfiguration', {})
+                        fs_info.update({
+                            'active_directory_id': windows_config.get('ActiveDirectoryId'),
+                            'throughput_capacity': windows_config.get('ThroughputCapacity'),
+                            'weekly_maintenance_start_time': windows_config.get('WeeklyMaintenanceStartTime'),
+                            'daily_automatic_backup_start_time': windows_config.get('DailyAutomaticBackupStartTime'),
+                            'automatic_backup_retention_days': windows_config.get('AutomaticBackupRetentionDays'),
+                            'copy_tags_to_backups': windows_config.get('CopyTagsToBackups')
+                        })
+                    elif fs['FileSystemType'] == 'LUSTRE':
+                        lustre_config = fs.get('LustreConfiguration', {})
+                        fs_info.update({
+                            'weekly_maintenance_start_time': lustre_config.get('WeeklyMaintenanceStartTime'),
+                            'data_repository_configuration': lustre_config.get('DataRepositoryConfiguration'),
+                            'deployment_type': lustre_config.get('DeploymentType'),
+                            'per_unit_storage_throughput': lustre_config.get('PerUnitStorageThroughput')
+                        })
+                    elif fs['FileSystemType'] == 'ONTAP':
+                        ontap_config = fs.get('OntapConfiguration', {})
+                        fs_info.update({
+                            'deployment_type': ontap_config.get('DeploymentType'),
+                            'throughput_capacity': ontap_config.get('ThroughputCapacity'),
+                            'weekly_maintenance_start_time': ontap_config.get('WeeklyMaintenanceStartTime'),
+                            'daily_automatic_backup_start_time': ontap_config.get('DailyAutomaticBackupStartTime'),
+                            'automatic_backup_retention_days': ontap_config.get('AutomaticBackupRetentionDays')
+                        })
+                    elif fs['FileSystemType'] == 'OPENZFS':
+                        openzfs_config = fs.get('OpenZFSConfiguration', {})
+                        fs_info.update({
+                            'deployment_type': openzfs_config.get('DeploymentType'),
+                            'throughput_capacity': openzfs_config.get('ThroughputCapacity'),
+                            'weekly_maintenance_start_time': openzfs_config.get('WeeklyMaintenanceStartTime'),
+                            'daily_automatic_backup_start_time': openzfs_config.get('DailyAutomaticBackupStartTime'),
+                            'automatic_backup_retention_days': openzfs_config.get('AutomaticBackupRetentionDays'),
+                            'copy_tags_to_backups': openzfs_config.get('CopyTagsToBackups')
+                        })
+                    
+                    fsx_data['file_systems'].append(fs_info)
+                    fsx_data['summary']['total_file_systems'] += 1
+                    fsx_data['summary']['total_storage_gb'] += fs.get('StorageCapacity', 0)
+                    
+                    # Contar tipos de sistema de arquivos
+                    fs_type = fs['FileSystemType']
+                    if fs_type not in fsx_data['summary']['file_system_types']:
+                        fsx_data['summary']['file_system_types'][fs_type] = 0
+                    fsx_data['summary']['file_system_types'][fs_type] += 1
+            
+            # Obter backups FSX
+            try:
+                paginator = self.fsx_client.get_paginator('describe_backups')
+                for page in paginator.paginate():
+                    for backup in page['Backups']:
+                        backup_info = {
+                            'backup_id': backup['BackupId'],
+                            'file_system_id': backup.get('FileSystemId'),
+                            'type': backup['Type'],
+                            'lifecycle': backup['Lifecycle'],
+                            'creation_time': backup['CreationTime'].isoformat() if backup.get('CreationTime') else None,
+                            'kms_key_id': backup.get('KmsKeyId'),
+                            'resource_arn': backup.get('ResourceARN'),
+                            'tags': backup.get('Tags', [])
+                        }
+                        
+                        fsx_data['backups'].append(backup_info)
+                        fsx_data['summary']['total_backups'] += 1
+            except Exception as e:
+                logger.warning(f"Erro ao obter backups FSX: {str(e)}")
+            
+            logger.info(f"Análise FSX concluída: {fsx_data['summary']['total_file_systems']} sistemas de arquivos, {fsx_data['summary']['total_backups']} backups")
+            return fsx_data
+            
+        except Exception as e:
+            logger.error(f"Erro na análise FSX: {str(e)}")
+            return fsx_data
+
+    def get_elastic_ips_analysis(self) -> Dict:
+        """Analisa Elastic IPs e identifica IPs não utilizados."""
+        logger.info("Iniciando análise de Elastic IPs...")
+        
+        # Estrutura padrão de retorno
+        eip_data = {
+            'elastic_ips': [],
+            'summary': {
+                'total_eips': 0,
+                'in_use': 0,
+                'not_in_use': 0,
+                'estimated_monthly_cost_unused': 0.0
+            }
+        }
+        
+        try:
+            # Obter todos os Elastic IPs
+            response = self.ec2_client.describe_addresses()
+            addresses = response.get('Addresses', [])
+            
+            logger.info(f"Encontrados {len(addresses)} Elastic IPs")
+            
+            # Preço estimado por EIP não utilizado por mês (aproximadamente $3.65/mês)
+            monthly_cost_per_unused_eip = 3.65
+            
+            for address in addresses:
+                allocation_id = address.get('AllocationId', 'N/A')
+                public_ip = address.get('PublicIp', 'N/A')
+                instance_id = address.get('InstanceId', '')
+                network_interface_id = address.get('NetworkInterfaceId', '')
+                association_id = address.get('AssociationId', '')
+                
+                # Determinar status de uso
+                if instance_id or network_interface_id or association_id:
+                    status = 'Em uso'
+                    in_use = True
+                else:
+                    status = 'Não utilizado'
+                    in_use = False
+                
+                # Obter informações da instância se anexado
+                instance_name = 'N/A'
+                instance_type = 'N/A'
+                if instance_id:
+                    try:
+                        instance_response = self.ec2_client.describe_instances(
+                            InstanceIds=[instance_id]
+                        )
+                        if instance_response['Reservations']:
+                            instance = instance_response['Reservations'][0]['Instances'][0]
+                            instance_name = next(
+                                (tag['Value'] for tag in instance.get('Tags', []) if tag['Key'] == 'Name'),
+                                f'Instance-{instance_id}'
+                            )
+                            instance_type = instance.get('InstanceType', 'N/A')
+                    except Exception as e:
+                        logger.warning(f"Erro ao obter detalhes da instância {instance_id}: {str(e)}")
+                
+                # Obter tags do EIP
+                tags = address.get('Tags', [])
+                tag_dict = {tag['Key']: tag['Value'] for tag in tags}
+                eip_name = tag_dict.get('Name', f'EIP-{allocation_id}')
+                
+                eip_info = {
+                    'allocation_id': allocation_id,
+                    'public_ip': public_ip,
+                    'name': eip_name,
+                    'status': status,
+                    'in_use': in_use,
+                    'instance_id': instance_id if instance_id else 'N/A',
+                    'instance_name': instance_name,
+                    'instance_type': instance_type,
+                    'network_interface_id': network_interface_id if network_interface_id else 'N/A',
+                    'association_id': association_id if association_id else 'N/A',
+                    'domain': address.get('Domain', 'N/A'),
+                    'tags': tag_dict
+                }
+                
+                eip_data['elastic_ips'].append(eip_info)
+                
+                # Atualizar contadores
+                eip_data['summary']['total_eips'] += 1
+                if in_use:
+                    eip_data['summary']['in_use'] += 1
+                else:
+                    eip_data['summary']['not_in_use'] += 1
+            
+            # Calcular custo estimado de EIPs não utilizados
+            eip_data['summary']['estimated_monthly_cost_unused'] = (
+                eip_data['summary']['not_in_use'] * monthly_cost_per_unused_eip
+            )
+            
+            logger.info(
+                f"Análise de Elastic IPs concluída: {eip_data['summary']['total_eips']} total, "
+                f"{eip_data['summary']['in_use']} em uso, {eip_data['summary']['not_in_use']} não utilizados"
+            )
+            
+            return eip_data
+            
+        except Exception as e:
+            logger.error(f"Erro na análise de Elastic IPs: {str(e)}")
+            return eip_data
+
+    def analyze_backup_coverage(self) -> Dict:
+        """Analisa a cobertura de backup para EC2 e RDS."""
+        logger.info("Analisando cobertura de backup...")
+        
+        # Inicializar estrutura de retorno padrão
+        default_result = {
+            'ec2_coverage': [],
+            'rds_coverage': [],
+            'orphaned_volumes': [],
+            'statistics': {
+                'ec2': {'total_instances': 0, 'with_backup': 0, 'no_backup': 0},
+                'rds': {'total_instances': 0, 'with_backup': 0, 'no_backup': 0},
+                'orphaned': {'total_orphaned_volumes': 0, 'orphaned_with_backup': 0, 'orphaned_no_backup': 0}
+            }
+        }
+        
+        try:
+            # Obter dados com tratamento individual de erros
+            logger.info("Coletando dados para análise de cobertura...")
+            
+            try:
+                ec2_instances = self.get_all_ec2_instances()
+            except Exception as e:
+                logger.error(f"Erro ao coletar instâncias EC2: {str(e)}")
+                ec2_instances = []
+            
+            try:
+                rds_instances = self.get_all_rds_instances()
+            except Exception as e:
+                logger.error(f"Erro ao coletar instâncias RDS: {str(e)}")
+                rds_instances = []
+            
+            try:
+                ebs_data = self.get_ebs_volumes_with_snapshots()
+            except Exception as e:
+                logger.error(f"Erro ao coletar dados EBS: {str(e)}")
+                ebs_data = {'volumes': [], 'snapshots': []}
+            
+            try:
+                backup_jobs = self.get_backup_jobs_optimized()
+            except Exception as e:
+                logger.error(f"Erro ao coletar jobs de backup: {str(e)}")
+                backup_jobs = []
+            
+            # Criar mapeamentos de recursos com backup
+            backed_up_resources = set()
+            for job in backup_jobs:
+                if job.get('ResourceArn'):
+                    backed_up_resources.add(job['ResourceArn'])
+            
+            # Analisar cobertura EC2
+            ec2_coverage = []
+            for instance in ec2_instances:
+                instance_arn = f"arn:aws:ec2:{self.region}:{self.session.client('sts').get_caller_identity()['Account']}:instance/{instance['instance_id']}"
+                
+                # Verificar se a instância tem backup
+                has_backup = instance_arn in backed_up_resources
+                
+                # Analisar volumes da instância
+                volume_coverage = []
+                for volume_info in instance['volumes']:
+                    volume_id = volume_info['volume_id']
+                    volume_arn = f"arn:aws:ec2:{self.region}:{self.session.client('sts').get_caller_identity()['Account']}:volume/{volume_id}"
+                    
+                    # Encontrar o volume nos dados EBS
+                    volume_data = next((v for v in ebs_data['volumes'] if v['volume_id'] == volume_id), None)
+                    
+                    # Verificar snapshots do volume
+                    volume_snapshots = [s for s in ebs_data['snapshots'] if s['volume_id'] == volume_id]
+                    
+                    volume_coverage.append({
+                        'volume_id': volume_id,
+                        'device_name': volume_info['device_name'],
+                        'size': volume_data.get('size', 0) if volume_data else 0,
+                        'volume_type': volume_data.get('volume_type', 'N/A') if volume_data else 'N/A',
+                        'encrypted': volume_data.get('encrypted', False) if volume_data else False,
+                        'has_backup': volume_arn in backed_up_resources,
+                        'snapshot_count': len(volume_snapshots),
+                        'latest_snapshot': max([s['start_time'] for s in volume_snapshots]) if volume_snapshots else None,
+                        'backup_status': self._determine_backup_status(volume_arn in backed_up_resources, len(volume_snapshots))
+                    })
+                
+                # Determinar status geral da instância
+                volume_statuses = [v['backup_status'] for v in volume_coverage]
+                if all(status == 'with_backup' for status in volume_statuses):
+                    instance_status = 'with_backup'
+                elif any(status == 'with_backup' for status in volume_statuses):
+                    instance_status = 'partial_backup'
+                else:
+                    instance_status = 'no_backup'
+                
+                # Calcular qualidade do backup
+                try:
+                    backup_quality = self._get_backup_quality_score(volume_coverage)
+                except Exception as e:
+                    logger.warning(f"Erro ao calcular qualidade do backup para instância {instance['instance_id']}: {str(e)}")
+                    backup_quality = {'score': 0, 'level': 'Erro', 'description': 'Erro no cálculo'}
+                
+                # Calcular detalhes de proteção
+                total_snapshots = sum(v['snapshot_count'] for v in volume_coverage)
+                encrypted_volumes = len([v for v in volume_coverage if v.get('encrypted', False)])
+                
+                protection_details = {
+                    'aws_backup_enabled': has_backup,
+                    'total_snapshots': total_snapshots,
+                    'encrypted_volumes': encrypted_volumes,
+                    'volume_protection_ratio': len([v for v in volume_coverage if v['backup_status'] == 'with_backup']) / len(volume_coverage) if volume_coverage else 0
+                }
+                
+                ec2_coverage.append({
+                    'instance_id': instance['instance_id'],
+                    'name': instance['name'],
+                    'instance_type': instance['instance_type'],
+                    'state': instance['state'],
+                    'availability_zone': instance['availability_zone'],
+                    'launch_time': instance['launch_time'],
+                    'has_backup': has_backup,
+                    'backup_status': instance_status,
+                    'volume_count': len(volume_coverage),
+                    'volumes': volume_coverage,
+                    'backup_quality': backup_quality,
+                    'protection_details': protection_details,
+                    'tags': instance['tags']
+                })
+            
+            # Analisar cobertura RDS
+            rds_coverage = []
+            for instance in rds_instances:
+                instance_arn = f"arn:aws:rds:{self.region}:{self.session.client('sts').get_caller_identity()['Account']}:db:{instance['db_instance_identifier']}"
+                
+                has_backup = instance_arn in backed_up_resources
+                has_automated_backup = instance['backup_retention_period'] > 0
+                
+                # Determinar status de backup
+                if has_backup or has_automated_backup:
+                    backup_status = 'with_backup'
+                else:
+                    backup_status = 'no_backup'
+                
+                rds_coverage.append({
+                    'db_instance_identifier': instance['db_instance_identifier'],
+                    'engine': instance['engine'],
+                    'engine_version': instance['engine_version'],
+                    'db_instance_class': instance['db_instance_class'],
+                    'db_instance_status': instance['db_instance_status'],
+                    'allocated_storage': instance['allocated_storage'],
+                    'multi_az': instance['multi_az'],
+                    'storage_encrypted': instance['storage_encrypted'],
+                    'has_aws_backup': has_backup,
+                    'has_automated_backup': has_automated_backup,
+                    'backup_retention_period': instance['backup_retention_period'],
+                    'preferred_backup_window': instance['preferred_backup_window'],
+                    'backup_status': backup_status,
+                    'availability_zone': instance['availability_zone'],
+                    'instance_create_time': instance['instance_create_time']
+                })
+            
+            # Volumes órfãos (não anexados a instâncias)
+            orphaned_volumes = []
+            for volume in ebs_data['volumes']:
+                if not volume['attached_instance']:
+                    volume_arn = f"arn:aws:ec2:{self.region}:{self.session.client('sts').get_caller_identity()['Account']}:volume/{volume['volume_id']}"
+                    volume_snapshots = [s for s in ebs_data['snapshots'] if s['volume_id'] == volume['volume_id']]
+                    
+                    orphaned_volumes.append({
+                        'volume_id': volume['volume_id'],
+                        'name': volume['name'],
+                        'size': volume['size'],
+                        'volume_type': volume['volume_type'],
+                        'state': volume['state'],
+                        'encrypted': volume['encrypted'],
+                        'create_time': volume['create_time'],
+                        'availability_zone': volume['availability_zone'],
+                        'has_backup': volume_arn in backed_up_resources,
+                        'snapshot_count': len(volume_snapshots),
+                        'backup_status': self._determine_backup_status(volume_arn in backed_up_resources, len(volume_snapshots)),
+                        'tags': volume['tags']
+                    })
+            
+            # Estatísticas de cobertura EC2 melhoradas
+            ec2_stats = {
+                'total_instances': len(ec2_instances),
+                'with_backup': len([i for i in ec2_coverage if i['backup_status'] == 'with_backup']),
+                'partial_backup': len([i for i in ec2_coverage if i['backup_status'] == 'partial_backup']),
+                'no_backup': len([i for i in ec2_coverage if i['backup_status'] == 'no_backup']),
+                'total_volumes': sum(len(i['volumes']) for i in ec2_coverage),
+                'volumes_with_backup': sum(len([v for v in i['volumes'] if v['backup_status'] == 'with_backup']) for i in ec2_coverage),
+                # Estatísticas de qualidade
+                'protection_complete': len([i for i in ec2_coverage if i.get('backup_quality', {}).get('score', 0) == 100]),
+                'protection_good': len([i for i in ec2_coverage if 75 <= i.get('backup_quality', {}).get('score', 0) < 100]),
+                'protection_partial': len([i for i in ec2_coverage if 50 <= i.get('backup_quality', {}).get('score', 0) < 75]),
+                'protection_minimal': len([i for i in ec2_coverage if 0 < i.get('backup_quality', {}).get('score', 0) < 50]),
+                'protection_none': len([i for i in ec2_coverage if i.get('backup_quality', {}).get('score', 0) == 0]),
+                # Estatísticas adicionais
+                'instances_with_aws_backup': len([i for i in ec2_coverage if i['protection_details']['aws_backup_enabled']]),
+                'total_snapshots': sum(i['protection_details']['total_snapshots'] for i in ec2_coverage),
+                'encrypted_volumes': sum(i['protection_details']['encrypted_volumes'] for i in ec2_coverage)
+            }
+            
+            rds_stats = {
+                'total_instances': len(rds_instances),
+                'with_backup': len([i for i in rds_coverage if i['backup_status'] == 'with_backup']),
+                'no_backup': len([i for i in rds_coverage if i['backup_status'] == 'no_backup']),
+                'with_automated_backup': len([i for i in rds_coverage if i['has_automated_backup']]),
+                'with_aws_backup': len([i for i in rds_coverage if i['has_aws_backup']])
+            }
+            
+            orphaned_stats = {
+                'total_orphaned_volumes': len(orphaned_volumes),
+                'orphaned_with_backup': len([v for v in orphaned_volumes if v['backup_status'] == 'with_backup']),
+                'orphaned_no_backup': len([v for v in orphaned_volumes if v['backup_status'] == 'no_backup'])
+            }
+            
+            logger.info(f"Análise de cobertura concluída: EC2 {ec2_stats['total_instances']} instâncias, RDS {rds_stats['total_instances']} instâncias")
+            
+            return {
+                'ec2_coverage': ec2_coverage,
+                'rds_coverage': rds_coverage,
+                'orphaned_volumes': orphaned_volumes,
+                'statistics': {
+                    'ec2': ec2_stats,
+                    'rds': rds_stats,
+                    'orphaned': orphaned_stats
+                }
+            }
+            
+        except Exception as e:
+            logger.error(f"Erro na análise de cobertura de backup: {str(e)}")
+            return {'ec2_coverage': [], 'rds_coverage': [], 'orphaned_volumes': [], 'statistics': {}}
+    
+    def _determine_backup_status(self, has_backup: bool, snapshot_count: int) -> str:
+        """Determina o status de backup baseado nos critérios melhorados."""
+        if has_backup and snapshot_count > 0:
+            return 'with_backup'  # Tem backup AWS Backup E snapshots
+        elif has_backup:
+            return 'with_backup'  # Tem backup AWS Backup
+        elif snapshot_count > 0:
+            return 'with_backup'  # Tem snapshots manuais/automáticos
+        else:
+            return 'no_backup'    # Sem proteção
+    
+    def _get_backup_quality_score(self, volume_coverage: List[Dict]) -> Dict:
+        """Calcula score de qualidade do backup para uma instância EC2."""
+        if not volume_coverage:
+            return {'score': 0, 'level': 'Sem Proteção', 'description': 'Nenhum volume encontrado'}
+        
+        total_volumes = len(volume_coverage)
+        volumes_with_backup = len([v for v in volume_coverage if v['backup_status'] == 'with_backup'])
+        
+        # Calcular score baseado na cobertura
+        coverage_percentage = (volumes_with_backup / total_volumes) * 100
+        
+        if coverage_percentage == 100:
+            return {
+                'score': 100,
+                'level': 'Proteção Completa',
+                'description': f'Todos os {total_volumes} volumes estão protegidos'
+            }
+        elif coverage_percentage >= 75:
+            return {
+                'score': int(coverage_percentage),
+                'level': 'Proteção Boa',
+                'description': f'{volumes_with_backup} de {total_volumes} volumes protegidos'
+            }
+        elif coverage_percentage >= 50:
+            return {
+                'score': int(coverage_percentage),
+                'level': 'Proteção Parcial',
+                'description': f'{volumes_with_backup} de {total_volumes} volumes protegidos'
+            }
+        elif coverage_percentage > 0:
+            return {
+                'score': int(coverage_percentage),
+                'level': 'Proteção Mínima',
+                'description': f'Apenas {volumes_with_backup} de {total_volumes} volumes protegidos'
+            }
+        else:
+            return {
+                'score': 0,
+                'level': 'Sem Proteção',
+                'description': f'Nenhum dos {total_volumes} volumes está protegido'
+            }
+
+    @retry_aws_call(max_retries=3, backoff_factor=1.0)
+    def get_backup_jobs_optimized(self) -> List[Dict]:
+        """Coleta jobs de backup de forma otimizada."""
+        try:
+            jobs = []
+            paginator = self.backup_client.get_paginator('list_backup_jobs')
+            
+            for page in paginator.paginate():
+                for job in page['BackupJobs']:
+                    jobs.append(job)
+            
+            logger.info(f"Coletados {len(jobs)} jobs de backup")
+            return jobs
+            
+        except Exception as e:
+            logger.error(f"Erro ao coletar jobs de backup: {str(e)}")
+            return []
+
+    def generate_comprehensive_report(self, days: int = 90) -> Dict:
+        """Gera relatório abrangente com análise de cobertura."""
+        log_step_start("Relatório Abrangente", f"Iniciando coleta de dados para {days} dias")
+        start_time = time.time()
+        
+        # Coleta de dados básicos
+        log_step_start("Coleta de Jobs de Backup", "Obtendo histórico de jobs de backup")
+        jobs = self.get_backup_jobs_optimized()
+        log_step_success("Coleta de Jobs de Backup", f"{len(jobs)} jobs coletados")
+        
+        log_step_start("Coleta de Planos de Backup", "Obtendo configurações de planos")
+        plans = self.get_backup_plans_detailed()
+        log_step_success("Coleta de Planos de Backup", f"{len(plans)} planos coletados")
+        
+        log_step_start("Coleta de Vaults de Backup", "Obtendo informações dos vaults")
+        vaults = self.get_backup_vaults_with_details()
+        log_step_success("Coleta de Vaults de Backup", f"{len(vaults)} vaults coletados")
+        
+        # Análise de cobertura
+        log_step_start("Análise de Cobertura", "Analisando cobertura de backup dos recursos")
+        coverage_analysis = self.analyze_backup_coverage()
+        coverage_stats = coverage_analysis.get('statistics', {})
+        if coverage_stats:
+            ec2_total = coverage_stats.get('ec2', {}).get('total_instances', 0)
+            rds_total = coverage_stats.get('rds', {}).get('total_instances', 0)
+            log_step_success("Análise de Cobertura", f"EC2: {ec2_total} instâncias, RDS: {rds_total} instâncias")
+        else:
+            log_step_warning("Análise de Cobertura", "Estatísticas não disponíveis")
+        
+        # Análise de Redshift
+        log_step_start("Análise Redshift", "Coletando análise detalhada de Redshift")
+        redshift_analysis = self.get_redshift_analysis()
+        redshift_summary = redshift_analysis.get('summary', {})
+        log_step_success("Análise Redshift", f"{redshift_summary.get('total_clusters', 0)} clusters, {redshift_summary.get('total_snapshots', 0)} snapshots")
+        
+        # Análise de FSX
+        log_step_start("Análise FSX", "Coletando análise detalhada de FSX")
+        fsx_analysis = self.get_fsx_analysis()
+        fsx_summary = fsx_analysis.get('summary', {})
+        log_step_success("Análise FSX", f"{fsx_summary.get('total_file_systems', 0)} sistemas de arquivos, {fsx_summary.get('total_backups', 0)} backups")
+        
+        # Análise de Elastic IPs
+        log_step_start("Análise Elastic IPs", "Iniciando análise de Elastic IPs")
+        elastic_ips_analysis = self.get_elastic_ips_analysis()
+        eip_stats = elastic_ips_analysis.get('statistics', {})
+        log_step_success("Análise Elastic IPs", f"{eip_stats.get('total_ips', 0)} total, {eip_stats.get('in_use', 0)} em uso, {eip_stats.get('not_in_use', 0)} não utilizados")
+        
+        # Análise de snapshots por ciclo de vida
+        log_step_start("Análise de Snapshots", "Coletando volumes EBS e snapshots")
+        ebs_data = self.get_ebs_volumes_with_snapshots()
+        log_step_success("Coleta EBS", f"{len(ebs_data.get('volumes', []))} volumes EBS e {len(ebs_data.get('snapshots', []))} snapshots")
+        
+        log_step_start("Ciclo de Vida dos Snapshots", "Analisando ciclo de vida dos snapshots")
+        snapshots_lifecycle = self.analyze_snapshots_lifecycle(ebs_data['snapshots'])
+        lifecycle_counters = snapshots_lifecycle.get('counters', {})
+        log_step_success("Ciclo de Vida dos Snapshots", f"{lifecycle_counters.get('recent', 0)} recentes, {lifecycle_counters.get('old', 0)} antigas, {lifecycle_counters.get('legacy', 0)} legadas")
+        
+        # Análise de tipos EBS
+        log_step_start("Análise de Tipos EBS", "Analisando tipos de volumes EBS")
+        backed_up_resources = set(job.get('ResourceArn', '') for job in jobs)
+        ebs_types_analysis = self.analyze_ebs_types(
+            ebs_data['volumes'], 
+            backed_up_resources, 
+            ebs_data['snapshots']
+        )
+        
+        # Filtrar jobs por período se necessário
+        cutoff_date = datetime.now(timezone.utc) - timedelta(days=days)
+        filtered_jobs = [
+            job for job in jobs 
+            if job.get('CreationDate') and job['CreationDate'] >= cutoff_date
+        ]
+        
+        # Recursos únicos
+        unique_resources = self._get_unique_resources(filtered_jobs)
+        
+        # Status summary
+        job_status = self._get_job_status_summary(filtered_jobs)
+        
+        execution_time = time.time() - start_time
+        
+        report = {
+            'metadata': {
+                'generated_at': datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S'),
+                'region': self.region,
+                'aws_profile': self.profile,
+                'period_days': days,
+                'execution_time_seconds': round(execution_time, 2),
+                'version': '3.0.0'
+            },
+            'summary': {
+                'total_backups': len(jobs),  # Total de jobs coletados (sem filtro de data)
+                'total_backups_period': len(filtered_jobs),  # Jobs no período especificado
+                'total_plans': len(plans),
+                'total_vaults': len(vaults),
+                'unique_resources': len(unique_resources),
+                'job_status_summary': job_status
+            },
+            'backup_coverage': coverage_analysis,
+            'redshift_analysis': redshift_analysis,
+            'fsx_analysis': fsx_analysis,
+            'elastic_ips_analysis': elastic_ips_analysis,
+            'snapshots_lifecycle': snapshots_lifecycle,
+            'ebs_types_analysis': ebs_types_analysis,
+            'ebs_data': ebs_data,
+            'backup_plans': plans,
+            'backup_vaults': vaults,
+            'unique_resources': unique_resources,
+            'backup_jobs': [{
+                'backup_job_id': job.get('BackupJobId', 'N/A'),
+                'resource_id': job['ResourceArn'].split('/')[-1] if 'ResourceArn' in job else 'N/A',
+                'resource_type': job.get('ResourceType', 'N/A'),
+                'resource_arn': job.get('ResourceArn', 'N/A'),
+                'backup_size_gb': round(job.get('BackupSizeInBytes', 0) / (1024**3), 4),
+                'backup_size_bytes': job.get('BackupSizeInBytes', 0),
+                'creation_date': job['CreationDate'].strftime('%Y-%m-%d %H:%M:%S') if 'CreationDate' in job else 'N/A',
+                'completion_date': job['CompletionDate'].strftime('%Y-%m-%d %H:%M:%S') if 'CompletionDate' in job else 'N/A',
+                'state': job.get('State', 'N/A'),
+                'status_message': job.get('StatusMessage', 'N/A'),
+                'vault_name': job.get('BackupVaultName', 'N/A'),
+                'recovery_point_arn': job.get('RecoveryPointArn', 'N/A'),
+                'is_encrypted': job.get('IsEncrypted', False),
+                'backup_type': job.get('BackupType', 'N/A'),
+                'iam_role_arn': job.get('IamRoleArn', 'N/A')
+            } for job in filtered_jobs]
+        }
+        
+        logger.info(f"Relatório gerado em {execution_time:.2f} segundos")
+        return report
+
+    @retry_aws_call(max_retries=3, backoff_factor=1.0)
+    def get_backup_plans_detailed(self) -> List[Dict]:
+        """Coleta planos de backup com detalhes."""
+        try:
+            plans = []
+            paginator = self.backup_client.get_paginator('list_backup_plans')
+            
+            for page in paginator.paginate():
+                for plan in page['BackupPlansList']:
+                    # Obter detalhes do plano
+                    plan_details = self.backup_client.get_backup_plan(
+                        BackupPlanId=plan['BackupPlanId']
+                    )
+                    
+                    plan_data = {
+                        'BackupPlanId': plan['BackupPlanId'],
+                        'BackupPlanName': plan['BackupPlanName'],
+                        'CreationDate': plan.get('CreationDate'),
+                        'LastExecutionDate': plan.get('LastExecutionDate'),
+                        'VersionId': plan.get('VersionId'),
+                        'BackupPlan': plan_details.get('BackupPlan', {})
+                    }
+                    plans.append(plan_data)
+            
+            logger.info(f"Coletados {len(plans)} planos de backup")
+            return plans
+            
+        except Exception as e:
+            logger.error(f"Erro ao coletar planos de backup: {str(e)}")
+            return []
+    
+    def get_backup_vaults_with_details(self) -> List[Dict]:
+        """Coleta vaults de backup com detalhes."""
+        try:
+            vaults = []
+            paginator = self.backup_client.get_paginator('list_backup_vaults')
+            
+            for page in paginator.paginate():
+                for vault in page['BackupVaultList']:
+                    vault_name = vault['BackupVaultName']
+                    
+                    # Obter estatísticas do vault
+                    try:
+                        stats = self.backup_client.describe_backup_vault(
+                            BackupVaultName=vault_name
+                        )
+                        vault.update(stats)
+                    except Exception as e:
+                        logger.warning(f"Erro ao obter estatísticas do vault {vault_name}: {str(e)}")
+                    
+                    vaults.append(vault)
+            
+            logger.info(f"Coletados {len(vaults)} vaults de backup")
+            return vaults
+            
+        except Exception as e:
+            logger.error(f"Erro ao coletar vaults de backup: {str(e)}")
+            return []
+
+    def _get_unique_resources(self, jobs: List[Dict]) -> List[Dict]:
+        """Extrai recursos únicos dos jobs de backup."""
+        resources = {}
+        for job in jobs:
+            resource_arn = job.get('ResourceArn', '')
+            if resource_arn and resource_arn not in resources:
+                resources[resource_arn] = {
+                    'resource_arn': resource_arn,
+                    'resource_type': job.get('ResourceType', 'N/A'),
+                    'resource_id': resource_arn.split('/')[-1] if '/' in resource_arn else resource_arn,
+                    'first_backup': job.get('CreationDate'),
+                    'backup_count': 1
+                }
+            elif resource_arn in resources:
+                resources[resource_arn]['backup_count'] += 1
+                if job.get('CreationDate') and job['CreationDate'] < resources[resource_arn]['first_backup']:
+                    resources[resource_arn]['first_backup'] = job['CreationDate']
+        
+        return list(resources.values())
+    
+    def _get_job_status_summary(self, jobs: List[Dict]) -> Dict:
+        """Gera sumário dos status dos jobs."""
+        status_count = {}
+        for job in jobs:
+            status = job.get('State', 'UNKNOWN')
+            status_count[status] = status_count.get(status, 0) + 1
+        return status_count
+
+    def create_html_report(self, report_data: Dict, output_prefix: str = 'backup-insights') -> str:
+        """Cria relatório HTML interativo."""
+        try:
+            timestamp = datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')
+            filename = f"reports/{output_prefix}_{timestamp}.html"
+            
+            html_content = self._generate_html_content(report_data)
+            
+            with open(filename, 'w', encoding='utf-8') as f:
+                f.write(html_content)
+            
+            logger.info(f"Relatório HTML criado: {filename}")
+            return filename
+            
+        except Exception as e:
+            logger.error(f"Erro ao criar relatório HTML: {str(e)}")
+            return ""
+
+    def _generate_html_content(self, report_data: Dict) -> str:
+        """Gera o conteúdo HTML do relatório usando template."""
+        # Carregar template HTML
+        template_path = os.path.join(os.path.dirname(__file__), 'template.tpl')
+        try:
+            with open(template_path, 'r', encoding='utf-8') as f:
+                template_content = f.read()
+        except FileNotFoundError:
+            logger.error(f"Template não encontrado: {template_path}")
+            return "<html><body><h1>Erro: Template não encontrado</h1></body></html>"
+        
+        # Extrair dados do relatório
+        metadata = report_data.get('metadata', {})
+        summary = report_data.get('summary', {})
+        coverage = report_data.get('backup_coverage', {})
+        
+        logger.info(f"Dados extraídos - Metadata: {len(metadata)} itens, Summary: {len(summary)} itens, Coverage: {len(coverage)} itens")
+        
+        # Estatísticas de cobertura
+        ec2_stats = coverage.get('statistics', {}).get('ec2', {})
+        rds_stats = coverage.get('statistics', {}).get('rds', {})
+        orphaned_stats = coverage.get('statistics', {}).get('orphaned', {})
+        
+        # Preparar dados para gráficos em formato JSON
+        chart_data = {
+            'ec2': {
+                'with_backup': ec2_stats.get('with_backup', 0),
+                'partial_backup': ec2_stats.get('partial_backup', 0),
+                'no_backup': ec2_stats.get('no_backup', 0)
+            },
+            'rds': {
+                'with_backup': rds_stats.get('with_backup', 0),
+                'no_backup': rds_stats.get('no_backup', 0)
+            }
+        }
+        
+        # Preparar dados das instâncias para JavaScript
+        instances_data = {
+            'ec2': coverage.get('ec2_coverage', []),
+            'rds': coverage.get('rds_coverage', []),
+            'ebs': report_data.get('ebs_types_analysis', {}).get('detailed_volumes', []),  # Volumes EBS com backup_status
+            'orphaned_volumes': coverage.get('orphaned_volumes', []),
+            'redshift_clusters': report_data.get('redshift_analysis', {}).get('clusters', []),
+            'fsx_filesystems': report_data.get('fsx_analysis', {}).get('file_systems', []),
+            'backup_jobs': report_data.get('backup_jobs', [])[:100],  # Limitar a 100 jobs
+            'elastic_ips': report_data.get('elastic_ips_analysis', {}).get('elastic_ips', [])  # Elastic IPs
+        }
+        
+        # Debug: Log dos dados coletados
+        logger.info(f"Dados para tabelas - EC2: {len(instances_data['ec2'])} instâncias, RDS: {len(instances_data['rds'])} instâncias, EBS: {len(instances_data['ebs'])} volumes")
+        
+        # Preparar cores da marca para JavaScript
+        brand_colors = {
+            'primary': PRIMARY_COLORS.get('navy_blue', '#1e3a8a'),
+            'success': STATUS_COLORS.get('success', '#10b981'),
+            'warning': STATUS_COLORS.get('warning', '#f59e0b'),
+            'danger': STATUS_COLORS.get('danger', '#dc2626'),
+            'info': STATUS_COLORS.get('info', '#3b82f6'),
+            'neutral': STATUS_COLORS.get('neutral', '#6b7280'),
+            'chart_colors': CHART_COLORS
+        }
+        
+        # Substituir placeholders no template
+        html_content = template_content
+        logger.info(f"Iniciando substituição de placeholders. Template tem {len(template_content)} caracteres.")
+        
+        # Dados básicos
+        html_content = html_content.replace('{{REPORT_TITLE}}', 'CS Insights (Compute & Storage Insights)')
+        html_content = html_content.replace('{{REPORT_SUBTITLE}}', f'Relatório de Análise de Compute & Storage - Região: {metadata.get("region", "N/A")}')
+        html_content = html_content.replace('{{GENERATED_AT}}', metadata.get('generated_at', 'N/A'))
+        html_content = html_content.replace('{{GENERATION_DATE}}', metadata.get('generated_at', 'N/A'))
+        html_content = html_content.replace('{{EXECUTION_TIME}}', str(metadata.get('execution_time_seconds', 0)))
+        html_content = html_content.replace('{{VERSION}}', metadata.get('version', 'N/A'))
+        
+        # Estatísticas de EBS Types - definir antes do uso
+        ebs_types_analysis = report_data.get('ebs_types_analysis', {})
+        ebs_statistics = ebs_types_analysis.get('statistics', {})
+        ebs_type_distribution = ebs_types_analysis.get('type_distribution', {})
+        
+        # Totais
+        html_content = html_content.replace('{{TOTAL_BACKUPS}}', str(summary.get('total_backups', 0)))
+        html_content = html_content.replace('{{TOTAL_EC2}}', str(ec2_stats.get('total_instances', 0)))
+        html_content = html_content.replace('{{EC2_TOTAL}}', str(ec2_stats.get('total_instances', 0)))
+        html_content = html_content.replace('{{TOTAL_RDS}}', str(rds_stats.get('total_instances', 0)))
+        html_content = html_content.replace('{{RDS_TOTAL}}', str(rds_stats.get('total_instances', 0)))
+        html_content = html_content.replace('{{TOTAL_ORPHANED}}', str(orphaned_stats.get('total_volumes', 0)))
+        html_content = html_content.replace('{{EBS_TOTAL}}', str(ebs_statistics.get('total_volumes', 0)))
+        
+        # Métricas do dashboard
+        total_resources = ec2_stats.get('total_instances', 0) + rds_stats.get('total_instances', 0)
+        total_with_backup = ec2_stats.get('with_backup', 0) + rds_stats.get('with_backup', 0)
+        total_partial_backup = ec2_stats.get('partial_backup', 0)
+        total_no_backup = ec2_stats.get('no_backup', 0) + rds_stats.get('no_backup', 0)
+        
+        html_content = html_content.replace('{{TOTAL_RESOURCES}}', str(total_resources))
+        html_content = html_content.replace('{{TOTAL_WITH_BACKUP}}', str(total_with_backup))
+        html_content = html_content.replace('{{TOTAL_PARTIAL_BACKUP}}', str(total_partial_backup))
+        html_content = html_content.replace('{{TOTAL_NO_BACKUP}}', str(total_no_backup))
+        
+        # Estatísticas EC2
+        html_content = html_content.replace('{{EC2_WITH_BACKUP}}', str(ec2_stats.get('with_backup', 0)))
+        html_content = html_content.replace('{{EC2_NO_BACKUP}}', str(ec2_stats.get('no_backup', 0)))
+        html_content = html_content.replace('{{EC2_COVERAGE_PERCENT}}', f"{ec2_stats.get('coverage_percentage', 0):.1f}")
+        
+        # Estatísticas RDS
+        html_content = html_content.replace('{{RDS_WITH_BACKUP}}', str(rds_stats.get('with_backup', 0)))
+        html_content = html_content.replace('{{RDS_NO_BACKUP}}', str(rds_stats.get('no_backup', 0)))
+        html_content = html_content.replace('{{RDS_COVERAGE_PERCENT}}', f"{rds_stats.get('coverage_percentage', 0):.1f}")
+        
+        # Estatísticas de Snapshots - corrigir para usar os dados corretos
+        snapshots_lifecycle = report_data.get('snapshots_lifecycle', {})
+        snapshots_counters = snapshots_lifecycle.get('counters', {})
+        snapshots_size_analysis = snapshots_lifecycle.get('size_analysis', {})
+        
+        # Usar counters para contadores e size_analysis para tamanhos
+        html_content = html_content.replace('{{SNAPSHOTS_TOTAL}}', str(snapshots_counters.get('total', 0)))
+        html_content = html_content.replace('{{SNAPSHOTS_RECENT}}', str(snapshots_counters.get('recent', 0)))
+        html_content = html_content.replace('{{SNAPSHOTS_OLD}}', str(snapshots_counters.get('old', 0)))
+        html_content = html_content.replace('{{SNAPSHOTS_LEGACY}}', str(snapshots_counters.get('legacy', 0)))
+        html_content = html_content.replace('{{SNAPSHOTS_RECENT_SIZE}}', f"{snapshots_size_analysis.get('recent_gb', 0):.1f}")
+        html_content = html_content.replace('{{SNAPSHOTS_OLD_SIZE}}', f"{snapshots_size_analysis.get('old_gb', 0):.1f}")
+        html_content = html_content.replace('{{SNAPSHOTS_LEGACY_SIZE}}', f"{snapshots_size_analysis.get('legacy_gb', 0):.1f}")
+        
+        # Placeholders adicionais de snapshots
+        html_content = html_content.replace('{{SNAPSHOTS_RECENT_COUNT}}', str(snapshots_counters.get('recent', 0)))
+        html_content = html_content.replace('{{SNAPSHOTS_OLD_COUNT}}', str(snapshots_counters.get('old', 0)))
+        html_content = html_content.replace('{{SNAPSHOTS_LEGACY_COUNT}}', str(snapshots_counters.get('legacy', 0)))
+        
+        # Debug log para snapshots
+        logger.info(f"Snapshots - Total: {snapshots_counters.get('total', 0)}, Recent: {snapshots_counters.get('recent', 0)}, Old: {snapshots_counters.get('old', 0)}, Legacy: {snapshots_counters.get('legacy', 0)}")
+        
+        # Estatísticas de EBS Types (já definidas acima)
+        html_content = html_content.replace('{{EBS_TOTAL_VOLUMES}}', str(ebs_statistics.get('total_volumes', 0)))
+        html_content = html_content.replace('{{EBS_ENCRYPTED_COUNT}}', str(ebs_statistics.get('encrypted_count', 0)))
+        html_content = html_content.replace('{{EBS_GP3_COUNT}}', str(ebs_type_distribution.get('gp3', {}).get('count', 0)))
+        html_content = html_content.replace('{{EBS_ATTACHED_COUNT}}', str(ebs_statistics.get('attached_count', 0)))
+        
+        # Placeholders EBS adicionais que estavam faltando
+        html_content = html_content.replace('{{EBS_TOTAL_SIZE}}', f"{ebs_statistics.get('total_size_gb', 0):.1f}")
+        html_content = html_content.replace('{{EBS_TOTAL_IOPS}}', str(ebs_statistics.get('total_iops', 0)))
+        html_content = html_content.replace('{{EBS_GP2_COUNT}}', str(ebs_type_distribution.get('gp2', {}).get('count', 0)))
+        
+        # Calcular volumes disponíveis (não anexados)
+        total_volumes = ebs_statistics.get('total_volumes', 0)
+        attached_count = ebs_statistics.get('attached_count', 0)
+        available_count = total_volumes - attached_count
+        html_content = html_content.replace('{{EBS_AVAILABLE_COUNT}}', str(available_count))
+        
+        # Estatísticas de Elastic IPs
+        elastic_ips_analysis = report_data.get('elastic_ips_analysis', {})
+        elastic_ips_statistics = elastic_ips_analysis.get('summary', {})
+        
+        html_content = html_content.replace('{{ELASTIC_IPS_TOTAL}}', str(elastic_ips_statistics.get('total_eips', 0)))
+        html_content = html_content.replace('{{ELASTIC_IPS_IN_USE}}', str(elastic_ips_statistics.get('in_use', 0)))
+        html_content = html_content.replace('{{ELASTIC_IPS_NOT_IN_USE}}', str(elastic_ips_statistics.get('not_in_use', 0)))
+        html_content = html_content.replace('{{ELASTIC_IPS_MONTHLY_COST}}', f"{elastic_ips_statistics.get('estimated_monthly_cost_unused', 0):.2f}")
+        
+        # Gerar linhas das tabelas HTML
+        ec2_table_rows = self._generate_ec2_table_rows(instances_data.get('ec2', []))
+        rds_table_rows = self._generate_rds_table_rows(instances_data.get('rds', []))
+        ebs_table_rows = self._generate_ebs_table_rows(instances_data.get('ebs', []))
+        snapshots_table_rows = self._generate_snapshots_table_rows(report_data.get('snapshots_lifecycle', {}))
+        elastic_ips_table_rows = self._generate_elastic_ips_table_rows(instances_data.get('elastic_ips', []))
+        
+        html_content = html_content.replace('{{EC2_TABLE_ROWS}}', ec2_table_rows)
+        html_content = html_content.replace('{{RDS_TABLE_ROWS}}', rds_table_rows)
+        html_content = html_content.replace('{{EBS_TABLE_ROWS}}', ebs_table_rows)
+        html_content = html_content.replace('{{SNAPSHOTS_TABLE_ROWS}}', snapshots_table_rows)
+        html_content = html_content.replace('{{ELASTIC_IPS_TABLE_ROWS}}', elastic_ips_table_rows)
+        
+        # Dados JSON para JavaScript
+        import json
+        html_content = html_content.replace('{{CHART_DATA}}', json.dumps(chart_data))
+        html_content = html_content.replace('{{INSTANCES_DATA}}', json.dumps(instances_data, default=str))
+        html_content = html_content.replace('{{BRAND_COLORS}}', json.dumps(brand_colors))
+        
+        logger.info(f"Substituição concluída. HTML final tem {len(html_content)} caracteres.")
+        
+        # Verificar se ainda existem placeholders não substituídos
+        remaining_placeholders = [placeholder for placeholder in ['{{REPORT_TITLE}}', '{{TOTAL_BACKUPS}}', '{{TOTAL_EC2}}', '{{CHART_DATA}}'] if placeholder in html_content]
+        if remaining_placeholders:
+            logger.warning(f"Placeholders não substituídos encontrados: {remaining_placeholders}")
+        else:
+            logger.info("Todos os placeholders principais foram substituídos com sucesso.")
+        
+        return html_content
+
+    def _generate_ec2_table_rows(self, ec2_instances):
+        """Gera as linhas HTML para a tabela de instâncias EC2"""
+        if not ec2_instances:
+            return '<tr><td colspan="6" class="text-center">Nenhuma instância EC2 encontrada</td></tr>'
+        
+        rows = []
+        for instance in ec2_instances:
+            backup_status = instance.get('backup_status', 'unknown')
+            status_class = {
+                'with_backup': 'success',
+                'partial_backup': 'warning', 
+                'no_backup': 'danger',
+                'unknown': 'secondary'
+            }.get(backup_status, 'secondary')
+            
+            status_text = {
+                'with_backup': 'Protegido',
+                'partial_backup': 'Parcial',
+                'no_backup': 'Não Protegido', 
+                'unknown': 'Desconhecido'
+            }.get(backup_status, 'Desconhecido')
+            
+            row = f'''
+            <tr>
+                <td>{instance.get('instance_id', 'N/A')}</td>
+                <td>{instance.get('name', 'N/A')}</td>
+                <td>{instance.get('instance_type', 'N/A')}</td>
+                <td>{instance.get('ami_name', 'N/A')}</td>
+                <td>{instance.get('state', 'N/A')}</td>
+                <td><span class="badge bg-{status_class}">{status_text}</span></td>
+                <td>
+                    <button class="btn btn-sm btn-outline-primary" onclick="showInstanceDetails('{instance.get('instance_id', '')}', 'ec2')">
+                        <i class="fas fa-info-circle"></i> Detalhes
+                    </button>
+                </td>
+            </tr>'''
+            rows.append(row)
+        
+        return ''.join(rows)
+    
+    def _generate_rds_table_rows(self, rds_instances):
+        """Gera as linhas HTML para a tabela de instâncias RDS"""
+        if not rds_instances:
+            return '<tr><td colspan="6" class="text-center">Nenhuma instância RDS encontrada</td></tr>'
+        
+        rows = []
+        for instance in rds_instances:
+            backup_status = instance.get('backup_status', 'unknown')
+            status_class = {
+                'with_backup': 'success',
+                'partial_backup': 'warning',
+                'no_backup': 'danger', 
+                'unknown': 'secondary'
+            }.get(backup_status, 'secondary')
+            
+            status_text = {
+                'with_backup': 'Protegido',
+                'partial_backup': 'Parcial',
+                'no_backup': 'Não Protegido',
+                'unknown': 'Desconhecido'
+            }.get(backup_status, 'Desconhecido')
+            
+            row = f'''
+            <tr>
+                <td>{instance.get('db_instance_identifier', 'N/A')}</td>
+                <td>{instance.get('engine', 'N/A')}</td>
+                <td>{instance.get('engine_version', 'N/A')}</td>
+                <td><span class="badge bg-{status_class}">{status_text}</span></td>
+                <td>
+                    <button class="btn btn-sm btn-outline-primary" onclick="showInstanceDetails('{instance.get('db_instance_identifier', '')}', 'rds')">
+                        <i class="fas fa-info-circle"></i> Detalhes
+                    </button>
+                </td>
+            </tr>'''
+            rows.append(row)
+        
+        return ''.join(rows)
+    
+    def _generate_ebs_table_rows(self, ebs_volumes):
+        """Gera as linhas HTML para a tabela de volumes EBS"""
+        if not ebs_volumes:
+            return '<tr><td colspan="10" class="text-center">Nenhum volume EBS encontrado</td></tr>'
+        
+        rows = []
+        for volume in ebs_volumes:
+            backup_status = volume.get('backup_status', 'unknown')
+            status_class = {
+                'with_backup': 'success',
+                'partial_backup': 'warning',
+                'no_backup': 'danger',
+                'unknown': 'secondary'
+            }.get(backup_status, 'secondary')
+            
+            status_text = {
+                'with_backup': 'Protegido',
+                'partial_backup': 'Parcial',
+                'no_backup': 'Não Protegido',
+                'unknown': 'Desconhecido'
+            }.get(backup_status, 'Desconhecido')
+            
+            size_gb = volume.get('size_gb', 0)
+            iops = volume.get('iops', 'N/A')
+            state = volume.get('state', 'N/A')
+            encrypted = 'Sim' if volume.get('encrypted', False) else 'Não'
+            volume_type = volume.get('volume_type', 'N/A')
+            
+            # Informação de anexo usando attached_instance
+            attached_to = volume.get('attached_instance', 'N/A')
+            if not attached_to or attached_to == '':
+                attached_to = 'N/A'
+            
+            # Contagem de snapshots
+            snapshot_count = volume.get('snapshot_count', 0)
+            
+            row = f'''
+            <tr>
+                <td>{volume.get('volume_id', 'N/A')}</td>
+                <td>{size_gb}</td>
+                <td>{volume_type}</td>
+                <td>{iops}</td>
+                <td>{state}</td>
+                <td>{attached_to}</td>
+                <td>{snapshot_count}</td>
+                <td>{encrypted}</td>
+                <td><span class="badge bg-{status_class}">{status_text}</span></td>
+                <td>
+                    <button class="btn btn-sm btn-outline-primary" onclick="showInstanceDetails('{volume.get('volume_id', '')}', 'ebs')">
+                        <i class="fas fa-info-circle"></i> Detalhes
+                    </button>
+                </td>
+            </tr>'''
+            rows.append(row)
+        
+        return ''.join(rows)
+    
+    def _generate_snapshots_table_rows(self, snapshots_data):
+        """Gera as linhas HTML para a tabela de snapshots"""
+        if not snapshots_data:
+            return '<tr><td colspan="8" class="text-center">Nenhum snapshot encontrado</td></tr>'
+        
+        # Combinar todos os snapshots de todas as categorias
+        all_snapshots = []
+        all_snapshots.extend(snapshots_data.get('recent', []))
+        all_snapshots.extend(snapshots_data.get('old', []))
+        all_snapshots.extend(snapshots_data.get('legacy', []))
+        
+        if not all_snapshots:
+            return '<tr><td colspan="8" class="text-center">Nenhum snapshot encontrado</td></tr>'
+        
+        rows = []
+        for snapshot in all_snapshots:
+            # Determinar ciclo de vida baseado na categoria
+            if snapshot in snapshots_data.get('recent', []):
+                lifecycle = '<span class="badge bg-success">Recente</span>'
+            elif snapshot in snapshots_data.get('old', []):
+                lifecycle = '<span class="badge bg-warning">Antiga</span>'
+            else:
+                lifecycle = '<span class="badge bg-danger">Legada</span>'
+            
+            # Status do snapshot
+            status = snapshot.get('state', 'unknown')
+            status_class = {
+                'completed': 'success',
+                'pending': 'warning',
+                'error': 'danger'
+            }.get(status, 'secondary')
+            
+            size_gb = snapshot.get('volume_size', 0)
+            start_time = snapshot.get('start_time', 'N/A')
+            age_days = 'N/A'
+            
+            if start_time != 'N/A':
+                try:
+                    from datetime import datetime, timezone
+                    if isinstance(start_time, str):
+                        start_time_dt = datetime.fromisoformat(start_time.replace('Z', '+00:00'))
+                    else:
+                        start_time_dt = start_time
+                    
+                    # Calcular idade em dias
+                    now = datetime.now(timezone.utc)
+                    if start_time_dt.tzinfo is None:
+                        start_time_dt = start_time_dt.replace(tzinfo=timezone.utc)
+                    
+                    age_delta = now - start_time_dt
+                    age_days = f"{age_delta.days} dias"
+                    
+                    # Formatar data para exibição
+                    start_time = start_time_dt.strftime('%d/%m/%Y %H:%M')
+                except Exception as e:
+                    start_time = str(start_time)
+                    age_days = 'N/A'
+            
+            row = f'''
+            <tr>
+                <td>{snapshot.get('snapshot_id', 'N/A')}</td>
+                <td>{snapshot.get('volume_id', 'N/A')}</td>
+                <td>{snapshot.get('description', 'N/A')}</td>
+                <td>{size_gb}</td>
+                <td>{start_time}</td>
+                <td>{age_days}</td>
+                <td><span class="badge bg-{status_class}">{status.title()}</span></td>
+                <td>{lifecycle}</td>
+            </tr>'''
+            rows.append(row)
+        
+        return ''.join(rows)
+    
+    def _generate_elastic_ips_table_rows(self, elastic_ips):
+        """Gera as linhas HTML para a tabela de Elastic IPs"""
+        if not elastic_ips:
+            return '<tr><td colspan="6" class="text-center">Nenhum Elastic IP encontrado</td></tr>'
+        
+        rows = []
+        for eip in elastic_ips:
+            # Status do EIP
+            is_in_use = eip.get('in_use', False)
+            status_class = 'success' if is_in_use else 'warning'
+            status_text = eip.get('status', 'Desconhecido')
+            
+            # Nome do EIP
+            name = eip.get('name', 'N/A')
+            
+            # Instance ID
+            instance_id = eip.get('instance_id', 'N/A')
+            if instance_id == '':
+                instance_id = 'N/A'
+            
+            row = f'''
+            <tr>
+                <td>{eip.get('public_ip', 'N/A')}</td>
+                <td>{name}</td>
+                <td><span class="badge bg-{status_class}">{status_text}</span></td>
+                <td>{instance_id}</td>
+                <td>{eip.get('allocation_id', 'N/A')}</td>
+                <td>{eip.get('domain', 'N/A')}</td>
+            </tr>'''
+            rows.append(row)
+        
+        return ''.join(rows)
+
+def main():
+    """Função principal do script."""
+    import argparse
+    import sys
+    
+    parser = argparse.ArgumentParser(
+        description='CS Insights (Compute & Storage Insights) - Análise abrangente de recursos AWS com relatório HTML',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Exemplos de uso:
+  %(prog)s --region us-east-1 --days 30
+  %(prog)s --region us-west-2 --profile production --days 90 --output-prefix company-cs
+  %(prog)s --region eu-west-1 --log-level DEBUG
+        """
+    )
+    
+    parser.add_argument('--region', '-r', 
+                       default='us-east-1',
+                       help='Região AWS (padrão: us-east-1)')
+    
+    parser.add_argument('--days', '-d', 
+                       type=int, default=90,
+                       help='Período em dias para análise (padrão: 90)')
+    
+    parser.add_argument('--profile', '-p',
+                       help='Perfil AWS a ser usado')
+    
+    parser.add_argument('--output-prefix', '-o',
+                       default='cs-insights',
+                       help='Prefixo para arquivos de saída (padrão: cs-insights)')
+    
+    parser.add_argument('--log-level', '-l',
+                       choices=['DEBUG', 'INFO', 'WARNING', 'ERROR'],
+                       default='INFO',
+                       help='Nível de log (padrão: INFO)')
+    
+    args = parser.parse_args()
+    
+    # Criar diretórios necessários
+    import os
+    os.makedirs('reports', exist_ok=True)
+    os.makedirs('logs', exist_ok=True)
+    
+    # Configurar logging com arquivo na pasta logs/
+    log_filename = f"logs/{args.output_prefix}_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.log"
+    logging.basicConfig(
+        level=getattr(logging, args.log_level),
+        format='%(asctime)s - %(levelname)s - %(message)s',
+        handlers=[
+            logging.FileHandler(log_filename),
+            logging.StreamHandler(sys.stdout)
+        ]
+    )
+    
+    logger = logging.getLogger(__name__)
+    
+    # Iniciar checklist de execução
+    start_time = datetime.now(timezone.utc)
+    log_checklist_header()
+    
+    log_checklist_item("Validação de parâmetros", "EXECUTANDO")
+    logger.info(f"CS Insights (Compute & Storage Insights) v3.0 - Iniciando análise")
+    logger.info(f"Região: {args.region}, Período: {args.days} dias, Perfil: {args.profile or 'default'}")
+    log_checklist_item("Validação de parâmetros", "CONCLUIDO")
+    
+    try:
+        # Inicializar analisador
+        log_checklist_item("Inicialização do cliente AWS", "EXECUTANDO")
+        analyzer = AWSBackupInsights(region=args.region, profile=args.profile)
+        log_checklist_item("Inicialização do cliente AWS", "CONCLUIDO")
+        
+        # Validar região
+        log_checklist_item("Validação da região AWS", "EXECUTANDO")
+        if not analyzer.validate_region():
+            log_checklist_item("Validação da região AWS", "ERRO")
+            sys.exit(1)
+        log_checklist_item("Validação da região AWS", "CONCLUIDO")
+        
+        # Gerar relatório
+        log_checklist_item("Geração do relatório abrangente", "EXECUTANDO")
+        log_step_start("Relatório Abrangente", f"Coletando dados dos últimos {args.days} dias")
+        report = analyzer.generate_comprehensive_report(days=args.days)
+        log_checklist_item("Geração do relatório abrangente", "CONCLUIDO")
+        
+        # Criar relatório HTML
+        log_checklist_item("Criação do relatório HTML", "EXECUTANDO")
+        html_file = analyzer.create_html_report(report, args.output_prefix)
+        if html_file:
+            log_checklist_item("Criação do relatório HTML", "CONCLUIDO")
+        else:
+            log_checklist_item("Criação do relatório HTML", "ERRO")
+        
+        # Salvar relatório JSON
+        log_checklist_item("Salvamento do relatório JSON", "EXECUTANDO")
+        import json
+        json_file = f"reports/{args.output_prefix}_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.json"
+        with open(json_file, 'w', encoding='utf-8') as f:
+            json.dump(report, f, indent=2, default=str, ensure_ascii=False)
+        log_checklist_item("Salvamento do relatório JSON", "CONCLUIDO")
+        
+        # Sumário final
+        log_step_success("Análise Completa", "Todos os relatórios foram gerados com sucesso")
+        logger.info(f"Relatório HTML: {html_file}")
+        logger.info(f"Relatório JSON: {json_file}")
+        
+        # Debug dos dados coletados
+        summary = report['summary']
+        coverage_stats = report['backup_coverage'].get('statistics', {})
+        
+        debug_summary = {
+            'total_backups': summary.get('total_backups', 0),
+            'total_plans': summary.get('total_plans', 0),
+            'total_vaults': summary.get('total_vaults', 0),
+            'execution_time': (datetime.now(timezone.utc) - start_time).total_seconds()
+        }
+        log_debug_data("Resumo da Execução", debug_summary)
+        
+        # Verificar se as estatísticas existem antes de acessar
+        if 'ec2' in coverage_stats and 'rds' in coverage_stats:
+            ec2_stats = coverage_stats['ec2']
+            rds_stats = coverage_stats['rds']
+            
+            coverage_debug = {
+                'ec2_total': ec2_stats.get('total_instances', 0),
+                'ec2_with_backup': ec2_stats.get('with_backup', 0),
+                'ec2_no_backup': ec2_stats.get('no_backup', 0),
+                'rds_total': rds_stats.get('total_instances', 0),
+                'rds_with_backup': rds_stats.get('with_backup', 0),
+                'rds_no_backup': rds_stats.get('no_backup', 0)
+            }
+            log_debug_data("Estatísticas de Cobertura", coverage_debug)
+        else:
+            log_step_warning("Estatísticas de Cobertura", "Dados não disponíveis no relatório")
+        
+        # Resumo final da execução
+        log_execution_summary(start_time, {
+            'version': '3.0.0',
+            'region': args.region,
+            'period_days': args.days
+        })
+        
+    except Exception as e:
+        log_step_error("Execução Principal", str(e))
+        sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()
